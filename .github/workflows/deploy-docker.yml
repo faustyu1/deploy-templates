@@ -1,0 +1,126 @@
+name: Reusable Docker Deploy
+
+on:
+  workflow_call:
+    inputs:
+      app_name:
+        description: "Folder name in /srv/apps (defaults to repository name)"
+        required: false
+        type: string
+        default: ""
+      compose_file:
+        description: "Path to compose file in repo (auto-detects compose.yaml or docker-compose.yml)"
+        required: false
+        type: string
+        default: ""
+      context:
+        description: "Docker build context"
+        required: false
+        type: string
+        default: "."
+      dockerfile:
+        description: "Path to Dockerfile"
+        required: false
+        type: string
+        default: "Dockerfile"
+      ssh_port:
+        description: "SSH port on target server (overridden by SSH_PORT secret if set)"
+        required: false
+        type: string
+        default: "22"
+      apps_dir:
+        description: "Base directory on server for Dockge stacks"
+        required: false
+        type: string
+        default: "/srv/apps"
+    secrets:
+      SSH_HOST:
+        required: true
+      SSH_USER:
+        required: true
+      SSH_KEY:
+        required: true
+      SSH_PORT:
+        required: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve variables
+        id: vars
+        shell: bash
+        run: |
+          APP_NAME="${{ inputs.app_name }}"
+          if [ -z "$APP_NAME" ]; then
+            APP_NAME="${GITHUB_REPOSITORY#*/}"
+          fi
+
+          COMPOSE_FILE="${{ inputs.compose_file }}"
+          if [ -z "$COMPOSE_FILE" ]; then
+            if [ -f "compose.yaml" ]; then
+              COMPOSE_FILE="compose.yaml"
+            elif [ -f "compose.yml" ]; then
+              COMPOSE_FILE="compose.yml"
+            elif [ -f "docker-compose.yml" ]; then
+              COMPOSE_FILE="docker-compose.yml"
+            elif [ -f "docker-compose.yaml" ]; then
+              COMPOSE_FILE="docker-compose.yaml"
+            else
+              echo "::error::No compose file found (compose.yaml / docker-compose.yml)"
+              exit 1
+            fi
+          fi
+
+          IMAGE="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]'):latest"
+
+          echo "app_name=${APP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "compose_file=${COMPOSE_FILE}" >> "$GITHUB_OUTPUT"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          push: true
+          tags: ${{ steps.vars.outputs.image }}
+
+      - name: Deploy to ${{ inputs.apps_dir }}/${{ steps.vars.outputs.app_name }}
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_KEY: ${{ secrets.SSH_KEY }}
+          SSH_PORT: ${{ secrets.SSH_PORT || inputs.ssh_port }}
+          APP_DIR: ${{ inputs.apps_dir }}/${{ steps.vars.outputs.app_name }}
+          COMPOSE_FILE: ${{ steps.vars.outputs.compose_file }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+
+          SSH_OPTS="-p $SSH_PORT -i ~/.ssh/id_deploy -o StrictHostKeyChecking=no"
+          SCP_OPTS="-P $SSH_PORT -i ~/.ssh/id_deploy -o StrictHostKeyChecking=no"
+
+          ssh $SSH_OPTS "$SSH_USER@$SSH_HOST" "mkdir -p '$APP_DIR' && touch '$APP_DIR/.env'"
+          scp $SCP_OPTS "$COMPOSE_FILE" "$SSH_USER@$SSH_HOST:$APP_DIR/compose.yaml"
+          ssh $SSH_OPTS "$SSH_USER@$SSH_HOST" "
+            set -e
+            cd '$APP_DIR'
+            docker compose pull
+            docker compose up -d --remove-orphans
+          "
